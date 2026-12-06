@@ -1,0 +1,46 @@
+name: KSA Deal Hunter
+on:
+  schedule:
+    # Runs every 10 minutes
+    - cron: '*/10 * * * *'
+  workflow_dispatch:  # Allow manual trigger
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Preserve history
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install httpx curl_cffi beautifulsoup4 python-dotenv requests
+
+      - name: Run Deal Hunter
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+        run: |
+          python main.py --test true --bypass-filter true
+
+      - name: Push state updates if new deals posted
+        if: hashFiles('data/posted_deals.json') != 'data/posted_deals.json'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global user.name "MarketBot" && \
+          git config --global user.email "bot@marketbot.local" && \
+          git add data/posted_deals.json && \
+          git commit -m "update: posted_deals.json" && \
+          git push
+        working-directory: ${{ github.workspace }}
