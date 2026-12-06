@@ -1,83 +1,101 @@
 import asyncio
+import json
 import logging
 from typing import List, Dict, Any
 from bs4 import BeautifulSoup
 
 try:
     from curl_cffi import requests as async_requests
+    from curl_cffi.const import CurlHttpVersion
+    HAS_CURL_CFFI = True
 except ImportError:
     import httpx as async_requests
+    HAS_CURL_CFFI = False
 
 logger = logging.getLogger(__name__)
 
-# Riyadh geolocation and headers for Noon Minutes KSA
 MINUTES_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Accept-Language": "ar-SA,ar;q=0.9",
-    "x-cms-caps": "express",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "ar-SA,ar;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.noon.com/saudi-ar/",
     "x-locale": "ar-sa",
     "x-platform": "web",
 }
 
+async def _fetch_html(url: str) -> str:
+    """Fetch HTML using HTTP/1.1 and browser impersonation to bypass HTTP/2 resets."""
+    if HAS_CURL_CFFI:
+        async with async_requests.AsyncSession(
+            impersonate="chrome124",
+            http_version=CurlHttpVersion.V1_1
+        ) as session:
+            response = await session.get(url, headers=MINUTES_HEADERS, timeout=20)
+            response.raise_for_status()
+            return response.text
+    else:
+        async with async_requests.AsyncClient(http2=False, follow_redirects=True) as client:
+            response = await client.get(url, headers=MINUTES_HEADERS, timeout=20)
+            response.raise_for_status()
+            return response.text
+
 async def fetch_noon_minutes_deals(keywords: List[str] = None) -> List[Dict[str, Any]]:
-    """Scan Noon Minutes KSA for express flash deals and open-box items."""
+    """Scan Noon KSA for express flash deals and high-discount items."""
     deals = []
-    url = "https://www.noon.com/saudi-ar/express-deals/"
+    urls = [
+        "https://noon.com",
+        "https://noon.com"
+    ]
 
-    try:
-        if hasattr(async_requests, 'AsyncSession'):
-            async with async_requests.AsyncSession() as session:
-                response = await session.get(url, headers=MINUTES_HEADERS, timeout=10)
-                html = response.text
-        else:
-            async with async_requests.AsyncClient() as client:
-                response = await client.get(url, headers=MINUTES_HEADERS, timeout=10)
-                html = response.text
-
-        soup = BeautifulSoup(html, "html.parser")
-
-        # Select items from Noon Minutes structure
-        items = soup.select("div[class*='productContainer']")
-        for item in items:
-            try:
-                title_elem = item.select_one("div[data-qa='product-name']")
-                if not title_elem:
-                    continue
-                title = title_elem.text.strip()
-
-                price_elem = item.select_one("strong[class*='price']")
-                if not price_elem:
-                    continue
-                current_price = float(price_elem.text.replace("SAR", "").replace(",", "").strip())
-
-                old_price_elem = item.select_one("span[class*='oldPrice']")
-                if old_price_elem:
-                    original_price = float(old_price_elem.text.replace("SAR", "").replace(",", "").strip())
-                else:
-                    original_price = current_price
-
-                link_elem = item.select_one("a")
-                link = f"https://www.noon.com{link_elem['href']}" if link_elem and link_elem.get('href') else url
-
-                sku = link.split("/")[-2] if "/" in link else title[:15]
-                discount_pct = ((original_price - current_price) / original_price * 100) if original_price > current_price else 0
-
-                deals.append({
-                    "id": f"noon_min_{sku}",
-                    "title": title,
-                    "platform": "نون مينتس (Noon Minutes)",
-                    "condition": "توصيل سريع / صفقة سريعة",
-                    "current_price": current_price,
-                    "original_price": original_price,
-                    "discount_pct": round(discount_pct, 2),
-                    "url": link
-                })
-            except Exception as e:
-                logger.debug(f"Error parsing Noon Minutes item: {e}")
+    for url in urls:
+        try:
+            html = await _fetch_html(url)
+            soup = BeautifulSoup(html, "html.parser")
+            next_data = soup.find("script", id="__NEXT_DATA__")
+            if not next_data or not next_data.string:
                 continue
 
-    except Exception as e:
-        logger.error(f"Noon Minutes scout error: {e}")
+            data = json.loads(next_data.string)
+            hits = (
+                data.get("props", {})
+                .get("pageProps", {})
+                .get("catalog", {})
+                .get("hits", [])
+            )
+
+            for hit in hits:
+                try:
+                    sku = hit.get("sku", "")
+                    if not sku or any(d["id"] == f"noon_min_{sku}" for d in deals):
+                        continue
+
+                    title = hit.get("name", "").strip()
+                    current_price = float(hit.get("sale_price") or hit.get("price") or 0)
+                    original_price = float(hit.get("price") or current_price)
+
+                    if not title or current_price <= 0:
+                        continue
+
+                    discount_pct = ((original_price - current_price) / original_price * 100) if original_price > current_price else 0
+                    item_url = hit.get("url", "")
+                    link = f"https://www.noon.com/saudi-ar/{item_url}/{sku}/p/" if item_url else f"https://www.noon.com/saudi-ar/{sku}/p/"
+
+                    deals.append({
+                        "id": f"noon_min_{sku}",
+                        "title": title,
+                        "platform": "نون إكسبريس / مينتس",
+                        "condition": "توصيل سريع / صفقة سريعة",
+                        "current_price": current_price,
+                        "original_price": original_price,
+                        "discount_pct": round(discount_pct, 2),
+                        "url": link
+                    })
+                except Exception as e:
+                    logger.debug(f"Error parsing Noon Minutes item: {e}")
+                    continue
+
+        except Exception as e:
+            logger.error(f"Noon Minutes scout error for {url}: {e}")
 
     return deals
 
