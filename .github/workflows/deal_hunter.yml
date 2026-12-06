@@ -31,7 +31,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
         run: |
-          python main.py --test true --bypass-filter true
+          python main.py --test --bypass-filter true
 
       - name: Push state updates if new deals posted
         if: hashFiles('data/posted_deals.json') != 'data/posted_deals.json'
